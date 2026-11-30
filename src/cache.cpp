@@ -540,9 +540,13 @@ void cache::push(const fstree::index& index, fstree::remote& remote) {
           push_tree(remote, hash);
 
           // Check the tree's children in the next round now that it's been pushed
-          std::lock_guard<std::mutex> lock(mutex);
-          next_trees.push_back(hash);
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            next_trees.push_back(hash);
+          }
 
+          // Nothing of the frame may be used once done, as the push may then
+          // return. That includes the mutex, which must be unlocked before.
           wg.done();
         }
         catch (const std::exception& e) {

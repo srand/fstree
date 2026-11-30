@@ -15,7 +15,12 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 using namespace fstree;
 namespace fs = std::filesystem;
@@ -168,6 +173,95 @@ class flat_remote : public fake_remote {
   }
 };
 
+// Remote without tree lookups that completes the upload of trees only after
+// the given number of file objects have been uploaded, so that the last
+// upload of a push to complete is that of a tree.
+class late_tree_remote : public flat_remote {
+ public:
+  explicit late_tree_remote(int files) : _files(files) {}
+
+  void write_object(const fstree::digest& hash, const std::filesystem::path& path) override {
+    if (path.extension() == ".tree") {
+      std::unique_lock<std::mutex> lock(_mutex);
+      _cv.wait(lock, [&] { return _write_count >= _files; });
+    }
+    flat_remote::write_object(hash, path);
+  }
+
+ private:
+  int _files;
+};
+
+// Size of the stack below the caller that is watched for writes. Larger than
+// the frame of cache::push, and small enough to be cleared before a thread
+// that was just signalled gets to run.
+constexpr size_t dead_stack_size = 2048;
+
+#if defined(_MSC_VER)
+#define FSTREE_TEST_NOINLINE __declspec(noinline)
+#else
+#define FSTREE_TEST_NOINLINE __attribute__((noinline))
+#endif
+
+// Clears the part of the stack that the frame of a function that just
+// returned to the caller was in, and returns true if something then writes to
+// it. Nothing may, as the frame no longer exists.
+FSTREE_TEST_NOINLINE bool dead_stack_written() {
+  volatile unsigned char stack[dead_stack_size];
+  for (size_t i = 0; i < dead_stack_size; i++) {
+    stack[i] = 0;
+  }
+
+  // Let the other threads run
+  std::this_thread::sleep_for(std::chrono::microseconds(100));
+
+  bool written = false;
+  for (size_t i = 0; i < dead_stack_size; i++) {
+    written = written || stack[i] != 0;
+  }
+  return written;
+}
+
+// Runs all threads of the process on a single processor while in scope, where
+// that is supported. A thread that signals another is then likely to be
+// preempted by it, before it gets to do anything more.
+class single_processor {
+ public:
+#ifdef __linux__
+  single_processor() {
+    _restore = sched_getaffinity(0, sizeof(_original), &_original) == 0;
+    if (_restore) {
+      cpu_set_t one;
+      CPU_ZERO(&one);
+      CPU_SET(sched_getcpu(), &one);
+      set_all(one);
+    }
+  }
+
+  ~single_processor() {
+    if (_restore) set_all(_original);
+  }
+
+ private:
+  // Threads are scheduled individually, so set the processors of each
+  static void set_all(const cpu_set_t& set) {
+    std::error_code ec;
+    for (const auto& task : fs::directory_iterator("/proc/self/task", ec)) {
+      sched_setaffinity(std::stoi(task.path().filename().string()), sizeof(set), &set);
+    }
+  }
+
+  cpu_set_t _original;
+  bool _restore = false;
+#else
+  single_processor() {}
+  ~single_processor() {}
+#endif
+
+  single_processor(const single_processor&) = delete;
+  single_processor& operator=(const single_processor&) = delete;
+};
+
 class PushTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -279,4 +373,31 @@ TEST_F(PushTest, ChecksEachDigestOnceWithoutTreeLookup) {
     EXPECT_EQ(1, count) << digest << " uploaded more than once";
   }
   EXPECT_EQ(static_cast<int>(writes.size()), remote.has_object_calls());
+}
+
+TEST_F(PushTest, UploadsDoNotUseFrameAfterPushReturns) {
+  // The uploads of a push run on other threads and refer to variables of
+  // cache::push, such as the mutex that protects the list of uploaded trees.
+  // They must be done with them when they report that they have finished,
+  // as cache::push may then return. An upload that still held the mutex
+  // unlocked it in a frame that was gone, corrupting the stack of the caller.
+  const int files = 4;
+  for (int i = 0; i < files; i++) {
+    CreateFile("dir" + std::to_string(i) + "/file.txt", "file " + std::to_string(i));
+  }
+
+  fstree::cache cache(root / "cache", fstree::cache::default_max_size, fstree::cache::default_retention);
+  fstree::index index(workspace(), fstree::glob_list());
+  index.refresh();
+  cache.add(index);
+
+  // The upload has to lose a race with the return of cache::push for the
+  // write to be seen, so push repeatedly, on a single processor if possible,
+  // where it does within a few pushes.
+  single_processor processor;
+  for (int i = 0; i < 1000; i++) {
+    late_tree_remote remote(files);
+    cache.push(index, remote);
+    ASSERT_FALSE(dead_stack_written()) << "an upload wrote to the frame of cache::push after it returned, push " << i;
+  }
 }
