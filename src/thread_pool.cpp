@@ -46,11 +46,20 @@ void thread_pool::enqueue(std::function<void()> f) {
   std::unique_lock<std::mutex> lock(_mutex);
   _queue.push(f);
   if (_idle == 0 && _threads.size() < _max_threads) {
-    spawn_worker();
+    try {
+      spawn_worker();
+      return;
+    }
+    catch (...) {
+      // Without any worker the function would never run, so it is not
+      // queued. Otherwise it is left for the workers there are.
+      if (_threads.empty()) {
+        _queue = {};
+        throw;
+      }
+    }
   }
-  else {
-    _cv.notify_one();
-  }
+  _cv.notify_one();
 }
 
 void thread_pool::enqueue_or_run(std::function<void()> f) {

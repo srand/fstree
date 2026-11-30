@@ -19,6 +19,24 @@ namespace fs = std::filesystem;
 
 namespace fstree {
 
+namespace {
+
+// Queues a job that reports to the wait group when it is done. If the job
+// can't be queued it is not counted, so that it is not waited for forever.
+template <typename F>
+void enqueue_job(fstree::pool& jobs, wait_group& wg, F&& job) {
+  wg.add(1);
+  try {
+    jobs.enqueue(std::forward<F>(job));
+  }
+  catch (...) {
+    wg.done();
+    throw;
+  }
+}
+
+}  // namespace
+
 std::filesystem::path cache::default_path() { return fstree::cache_path(); }
 
 cache::cache()
@@ -87,10 +105,12 @@ void cache::add(fstree::index& index, bool dirty_only) {
   // Whether the tree object of each directory must be created
   std::vector<char> dirs_missing(dirs.size(), 0);
 
+  // Jobs refer to this frame, so they must finish before an exception leaves it
+  wait_guard guard(wg);
+
   // Runs a function in the pool, reporting exceptions to the wait group
   const auto run = [&pool, &wg](std::function<void()> f) {
-    wg.add(1);
-    pool.enqueue([&wg, f = std::move(f)]() {
+    enqueue_job(pool, wg, [&wg, f = std::move(f)]() {
       try {
         f();
         wg.done();
@@ -200,10 +220,12 @@ void cache::index_from_tree(const fstree::digest& hash, fstree::index& index) {
   while (!trees.empty()) {
     std::vector<inode::ptr> new_trees;
 
+    // Jobs refer to this frame, so they must finish before an exception leaves it
+    wait_guard guard(wg);
+
     // For each tree, read its content and add child directories to the list of trees to read.
     for (auto& tree : trees) {
-      wg.add(1);
-      pool.enqueue([this, &index, &mutex, &wg, &tree, &new_trees]() {
+      enqueue_job(pool, wg, [this, &index, &mutex, &wg, &tree, &new_trees]() {
         try {
           read_tree(tree->hash(), tree);
 
@@ -453,12 +475,14 @@ void cache::push_without_tree_lookup(
   // Identical files and directories share a digest, check each only once
   std::unordered_set<std::string> checked;
 
+  // Jobs refer to this frame, so they must finish before an exception leaves it
+  wait_guard guard(wg);
+
   const auto check = [&](const fstree::digest& hash, bool is_tree) {
     if (!checked.insert(hash.string()).second) return;
 
     // Each check is a request to the remote, so run them in parallel
-    wg.add(1);
-    pool.enqueue([&, hash, is_tree]() {
+    enqueue_job(pool, wg, [&, hash, is_tree]() {
       try {
         if (!remote.has_object(hash)) {
           std::lock_guard<std::mutex> lock(mutex);
@@ -511,6 +535,10 @@ void cache::push(const fstree::index& index, fstree::remote& remote) {
     return pushed.insert(hash.string()).second;
   };
 
+  // Uploads refer to this frame, so they must finish before an exception
+  // leaves it
+  wait_guard guard(wg);
+
   // Upload missing trees and objects in parallel
   const auto upload_missing = [&](const std::vector<fstree::digest>& missing_trees,
                                   const std::vector<fstree::digest>& missing_objects) {
@@ -518,8 +546,7 @@ void cache::push(const fstree::index& index, fstree::remote& remote) {
       if (!first_push(hash)) continue;
       event("cache::remote_missing_object", hash.string());
 
-      wg.add(1);
-      pool.enqueue([this, &wg, &remote, hash]() {
+      enqueue_job(pool, wg, [this, &wg, &remote, hash]() {
         try {
           push_object(remote, hash);
           wg.done();
@@ -534,8 +561,7 @@ void cache::push(const fstree::index& index, fstree::remote& remote) {
       if (!first_push(hash)) continue;
       event("cache::remote_missing_tree", hash.string());
 
-      wg.add(1);
-      pool.enqueue([this, &next_trees, &mutex, &wg, &remote, hash]() {
+      enqueue_job(pool, wg, [this, &next_trees, &mutex, &wg, &remote, hash]() {
         try {
           push_tree(remote, hash);
 
@@ -576,11 +602,6 @@ void cache::push(const fstree::index& index, fstree::remote& remote) {
       wg.wait_rethrow();
       return;
     }
-    catch (...) {
-      // Uploads already started refer to this frame, let them finish first
-      wg.wait();
-      throw;
-    }
 
     wg.wait_rethrow();
 
@@ -606,10 +627,12 @@ void cache::pull(fstree::index& index, fstree::remote& remote, const fstree::dig
   // Check if trees are present locally, otherwise pull the tree from the remote.
   // Pull all objects in parallel.
   while (!trees.empty()) {
+    // Jobs refer to this frame, so they must finish before an exception leaves it
+    wait_guard guard(wg);
+
     // Pull all discovered trees in parallel
     for (auto& tree : trees) {
-      wg.add(1);
-      pool.enqueue([this, &wg, &remote, &tree]() {
+      enqueue_job(pool, wg, [this, &wg, &remote, &tree]() {
         try {
           pull_tree(remote, tree->hash());
           read_tree(tree->hash(), tree);
@@ -627,9 +650,9 @@ void cache::pull(fstree::index& index, fstree::remote& remote, const fstree::dig
     // Pull all objects in parallel, add trees to list of trees to pull
     std::mutex mutex;
     std::vector<inode::ptr> new_trees;
+    wait_guard objects_guard(wg);
     for (auto& tree : trees) {
-      wg.add(1);
-      pool.enqueue([this, &index, &wg, &remote, tree, &new_trees, &pool, &mutex]() {
+      enqueue_job(pool, wg, [this, &index, &wg, &remote, tree, &new_trees, &pool, &mutex]() {
         try {
           for (auto& inode : *tree) {
             {
@@ -645,23 +668,15 @@ void cache::pull(fstree::index& index, fstree::remote& remote, const fstree::dig
               continue;
             }
 
-            wg.add(1);
-            try {
-              pool.enqueue([this, &wg, &remote, inode]() {
-                try {
-                  pull_object(remote, inode->hash());
-                  wg.done();
-                }
-                catch (const std::exception& e) {
-                  wg.exception(e);
-                }
-              });
-            }
-            catch (...) {
-              // Not queued, or the pull would wait for it forever
-              wg.done();
-              throw;
-            }
+            enqueue_job(pool, wg, [this, &wg, &remote, inode]() {
+              try {
+                pull_object(remote, inode->hash());
+                wg.done();
+              }
+              catch (const std::exception& e) {
+                wg.exception(e);
+              }
+            });
           }
 
           wg.done();
@@ -704,10 +719,12 @@ bool cache::claim_eviction(std::chrono::seconds interval) {
 void cache::evict() {
   fstree::wait_group wg;
 
+  // Jobs refer to this frame, so they must finish before an exception leaves it
+  wait_guard guard(wg);
+
   for (const auto& entry : sorted_directory_iterator(_objectdir, glob_list(), false)) {
     if (entry->is_directory()) {
-      wg.add(1);
-      get_pool().enqueue([this, entry, &wg]() {
+      enqueue_job(get_pool(), wg, [this, entry, &wg]() {
         try {
           evict_subdir(_objectdir / to_path(entry->path()));
           wg.done();
