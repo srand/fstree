@@ -28,6 +28,11 @@ void sorted_directory_iterator::read_directory(
 {
   std::error_code ec;
   fstree::wait_group wg;
+
+  // Subdirectories are read by tasks that refer to this frame and to the
+  // iterator, so they must finish before an exception leaves the function
+  wait_guard guard(wg);
+
   fs::directory_iterator it(abs, ec);
 
   for (const auto& entry : it) {
@@ -81,16 +86,23 @@ void sorted_directory_iterator::read_directory(
     // Recurse if it's a directory
     if (_recursive && type == fs::file_type::directory) {
       wg.add(1);
-      _pool->enqueue_or_run([this, abs, name, path, node, &wg] {
-        try {
-          inode::ptr node_c = intrusive_ptr<inode>(node);
-          read_directory(abs / name, path, node_c, _ignores);
-          wg.done();
-        }
-        catch (const std::exception& e) {
-          wg.exception(e);
-        }
-      });
+      try {
+        _pool->enqueue_or_run([this, abs, name, path, node, &wg] {
+          try {
+            inode::ptr node_c = intrusive_ptr<inode>(node);
+            read_directory(abs / name, path, node_c, _ignores);
+            wg.done();
+          }
+          catch (const std::exception& e) {
+            wg.exception(e);
+          }
+        });
+      }
+      catch (...) {
+        // Not queued, or the guard would wait for it forever
+        wg.done();
+        throw;
+      }
     }
   }
 

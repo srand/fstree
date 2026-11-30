@@ -630,33 +630,46 @@ void cache::pull(fstree::index& index, fstree::remote& remote, const fstree::dig
     for (auto& tree : trees) {
       wg.add(1);
       pool.enqueue([this, &index, &wg, &remote, tree, &new_trees, &pool, &mutex]() {
-        for (auto& inode : *tree) {
-          {
-            std::lock_guard<std::mutex> lock(mutex);
-            index.push_back(inode);
-          }
+        try {
+          for (auto& inode : *tree) {
+            {
+              std::lock_guard<std::mutex> lock(mutex);
+              index.push_back(inode);
+            }
 
-          if (inode->is_symlink()) continue;
+            if (inode->is_symlink()) continue;
 
-          if (inode->is_directory()) {
-            std::lock_guard<std::mutex> lock(mutex);
-            new_trees.push_back(inode);
-            continue;
-          }
+            if (inode->is_directory()) {
+              std::lock_guard<std::mutex> lock(mutex);
+              new_trees.push_back(inode);
+              continue;
+            }
 
-          wg.add(1);
-          pool.enqueue([this, &wg, &remote, inode]() {
+            wg.add(1);
             try {
-              pull_object(remote, inode->hash());
+              pool.enqueue([this, &wg, &remote, inode]() {
+                try {
+                  pull_object(remote, inode->hash());
+                  wg.done();
+                }
+                catch (const std::exception& e) {
+                  wg.exception(e);
+                }
+              });
+            }
+            catch (...) {
+              // Not queued, or the pull would wait for it forever
               wg.done();
+              throw;
             }
-            catch (const std::exception& e) {
-              wg.exception(e);
-            }
-          });
-        }
+          }
 
-        wg.done();
+          wg.done();
+        }
+        catch (const std::exception& e) {
+          // Reported to the pull, rather than ending the process
+          wg.exception(e);
+        }
       });
     }
 
